@@ -22,10 +22,12 @@ public class LoginActivity extends Activity {
     private SharedPreferences prefs;
     private EditText username, email, password;
     private Button login, create;
+    private boolean creating;
+    private TextView nameLabel;
     private TextView message;
     private String access = "";
 
-    private static class Answer {
+    static class Answer {
         final int code; final String body;
         Answer(int code, String body) { this.code = code; this.body = body; }
     }
@@ -36,16 +38,43 @@ public class LoginActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(40, 24, 40, 24);
-        box.setBackgroundColor(0xdd0b0a24);
-        TextView title = label("Sign in", 26, 0xff35e7ff);
-        box.addView(title);
-        email = field(box, "Email", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        password = field(box, "Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        username = field(box, "Username (new players)", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        login = button(box, "Log in", v -> submit(false));
-        create = button(box, "Create account", v -> submit(true));
-        message = label("", 16, 0xffeaf6ff);
+        box.setPadding(48, 24, 48, 24);
+        box.setBackgroundColor(0xee0c0e1c);
+        View stripe = new View(this);
+        stripe.setBackgroundColor(0xffff2a4d);
+        box.addView(stripe, new LinearLayout.LayoutParams(-1, 6));
+        ImageView brand = new ImageView(this);
+        brand.setImageResource(R.drawable.logo);
+        brand.setAdjustViewBounds(true);
+        brand.setMaxHeight(110);
+        box.addView(brand, new LinearLayout.LayoutParams(-2, -2));
+        heading(box, "SIGN IN", 30, 0xfff4f6fb);
+        heading(box, "Welcome back, survivor", 14, 0xff8b95aa);
+        heading(box, "EMAIL", 12, 0xff8b95aa);
+        email = field(box, "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        heading(box, "PASSWORD", 12, 0xff8b95aa);
+        password = field(box, "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        nameLabel = heading(box, "USERNAME", 12, 0xff8b95aa);
+        username = field(box, "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        nameLabel.setVisibility(View.GONE);
+        username.setVisibility(View.GONE);
+        login = button(box, "LOG IN", v -> submit(creating));
+        login.setBackgroundColor(0xffe0204a);
+        create = button(box, "New here? Create an account", v -> {
+            creating = !creating;
+            nameLabel.setVisibility(creating ? View.VISIBLE : View.GONE);
+            username.setVisibility(creating ? View.VISIBLE : View.GONE);
+            login.setText(creating ? "CREATE ACCOUNT" : "LOG IN");
+            create.setText(creating ? "Have an account? Log in" : "New here? Create an account");
+        });
+        create.setBackgroundColor(0);
+        create.setTextColor(0xff8b95aa);
+        Button discord = button(box, "JOIN OUR DISCORD", v -> {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://discord.gg/6JX4jhkuQq"))); }
+            catch (android.content.ActivityNotFoundException e) { say("discord.gg/6JX4jhkuQq"); }
+        });
+        discord.setBackgroundColor(0xff5865f2);
+        message = label("", 14, 0xffeaf6ff);
         box.addView(message);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -72,6 +101,14 @@ public class LoginActivity extends Activity {
         TextView v = new TextView(this);
         v.setText(text); v.setTextSize(size); v.setTextColor(color); v.setGravity(Gravity.CENTER);
         v.setPadding(0, 12, 0, 12);
+        return v;
+    }
+
+    private TextView heading(LinearLayout box, String text, int size, int color) {
+        TextView v = label(text, size, color);
+        v.setGravity(Gravity.START);
+        v.setPadding(0, 6, 0, 0);
+        box.addView(v, new LinearLayout.LayoutParams(-1, -2));
         return v;
     }
 
@@ -131,9 +168,13 @@ public class LoginActivity extends Activity {
         }
         Answer a = post("/rest/v1/rpc/balance", new JSONObject(), access);
         String diamonds = a.code == 200 ? String.valueOf(new JSONTokener(a.body).nextValue()) : null;
-        if (diamonds != null && diamonds.isEmpty()) { say("Choose a username, then press Log in"); return; }
+        if (diamonds != null && diamonds.isEmpty()) {
+            runOnUiThread(() -> { nameLabel.setVisibility(View.VISIBLE); username.setVisibility(View.VISIBLE); });
+            say("Choose a username, then press Log in");
+            return;
+        }
         runOnUiThread(() -> {
-            startActivity(new Intent(this, MainActivity.class).putExtra("diamonds", diamonds));
+            startActivity(new Intent(this, MainActivity.class).putExtra("access", access));
             finish();
         });
     }
@@ -152,7 +193,7 @@ public class LoginActivity extends Activity {
 
     private void say(String text) { runOnUiThread(() -> message.setText(text)); }
 
-    private static Answer post(String path, JSONObject body, String token) throws IOException {
+    static Answer post(String path, JSONObject body, String token) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(URL_BASE + path).openConnection();
         try {
             c.setConnectTimeout(8000); c.setReadTimeout(8000);

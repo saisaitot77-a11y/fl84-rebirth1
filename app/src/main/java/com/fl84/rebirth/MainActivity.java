@@ -1,6 +1,12 @@
 package com.fl84.rebirth;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.widget.EditText;
+import android.widget.Toast;
+import java.util.*;
+import java.util.concurrent.*;
+import org.json.JSONTokener;
 import android.app.PendingIntent;
 import android.content.*;
 import android.content.pm.PackageInstaller;
@@ -18,7 +24,16 @@ public class MainActivity extends Activity {
     private static final int PICK = 1;
     private SharedPreferences prefs;
     private Hud hud;
-    private String status = "Press PLAY to start";
+    private static final String DISCORD = "https://discord.gg/6JX4jhkuQq";
+    private final ExecutorService net = Executors.newSingleThreadExecutor();
+    private final Handler timer = new Handler(Looper.getMainLooper());
+    private volatile String access = "", diamonds = "0", online = "", myName = "";
+    private volatile boolean connected;
+    private volatile List<String[]> friends = new ArrayList<>();
+    private final Runnable beat = new Runnable() {
+        @Override public void run() { net.execute(() -> sync()); timer.postDelayed(this, 30000); }
+    };
+    private String status = "Choose your game to begin";
     private String pending = "";
     private volatile boolean busy;
 
@@ -45,6 +60,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        access = String.valueOf(getIntent().getStringExtra("access"));
         hud = new Hud(this);
         setContentView(hud);
         IntentFilter filter = new IntentFilter(RESULT);
@@ -163,83 +179,238 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Drawn on a 960 x 540 stage, scaled to fit any screen
-    private class Hud extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private float scale, left, top, angle;
-        private final Bitmap art = BitmapFactory.decodeResource(getResources(), R.drawable.background);
-        private final Paint smooth = new Paint(Paint.FILTER_BITMAP_FLAG);
-        private final RectF box = new RectF();
+    @Override protected void onResume() { super.onResume(); timer.post(beat); }
+    @Override protected void onPause() { timer.removeCallbacks(beat); super.onPause(); }
 
-        Hud(Context c) { super(c); }
-
-        private void line(Canvas c, int color, float width, float x1, float y1, float x2, float y2) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setColor(color);
-            paint.setStrokeWidth(width);
-            c.drawLine(x1, y1, x2, y2, paint);
+    // Calls a database function, renewing the sign-in once if it has expired. Network thread only.
+    private String rpc(String fn, String name) {
+        try {
+            JSONObject body = new JSONObject();
+            if (name != null) body.put("p_name", name);
+            LoginActivity.Answer a = LoginActivity.post("/rest/v1/rpc/" + fn, body, access);
+            if (a.code == 401) {
+                SharedPreferences account = getSharedPreferences("account", MODE_PRIVATE);
+                LoginActivity.Answer fresh = LoginActivity.post("/auth/v1/token?grant_type=refresh_token",
+                        new JSONObject().put("refresh_token", account.getString("refresh", "")), "");
+                if (fresh.code != 200) return null;
+                JSONObject token = new JSONObject(fresh.body);
+                access = token.getString("access_token");
+                account.edit().putString("refresh", token.getString("refresh_token")).apply();
+                a = LoginActivity.post("/rest/v1/rpc/" + fn, body, access);
+            }
+            if (a.code == 204) return "";
+            return a.code == 200 ? String.valueOf(new JSONTokener(a.body).nextValue()) : null;
+        } catch (Exception e) {
+            return null;
         }
+    }
 
-        private void text(Canvas c, String s, float x, float y, float size, int color, boolean center) {
-            paint.setStyle(Paint.Style.FILL);
+    private void sync() {
+        String data = rpc("sync2", null);
+        connected = data != null;
+        if (data != null) {
+            List<String[]> list = new ArrayList<>();
+            for (String part : data.split("~")) {
+                String[] f = part.split(":");   // kind, name, picture version
+                if (f.length < 3) continue;
+                if (f[0].equals("me")) myName = f[1]; else list.add(f);
+            }
+            friends = list;
+            String count = rpc("online_count", null), balance = rpc("balance", null);
+            if (count != null) online = count;
+            if (balance != null) diamonds = balance;
+        }
+        hud.postInvalidate();
+    }
+
+    private void toast(String text) {
+        runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+    }
+
+    private void friend(String fn, String name) {
+        net.execute(() -> {
+            String result = rpc(fn, name);
+            if (result == null) toast("That did not work. Try again");
+            else if (!result.isEmpty() && !result.equals("ok")) toast(result);
+            sync();
+        });
+    }
+
+    private void ask(String title, java.util.function.Consumer<String> done) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        new AlertDialog.Builder(this).setTitle(title).setView(input)
+                .setPositiveButton("OK", (d, w) -> {
+                    String value = input.getText().toString().trim();
+                    if (!value.isEmpty()) done.accept(value);
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void info(String title, String text) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("Close", null).show();
+    }
+
+    private void discord() {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(DISCORD))); }
+        catch (ActivityNotFoundException e) { info("Discord", DISCORD); }
+    }
+
+    private void settings() {
+        new AlertDialog.Builder(this).setTitle("Settings")
+                .setItems(new String[]{"Choose game file", "Forget installed game"}, (d, which) -> {
+                    if (which == 0) choose();
+                    else { prefs.edit().remove("package").apply(); say("Choose your game to begin"); }
+                }).show();
+    }
+
+    private void logOut() {
+        if (busy) return;
+        net.execute(() -> {
+            rpc("go_offline", null);
+            getSharedPreferences("account", MODE_PRIVATE).edit().clear().apply();
+            runOnUiThread(() -> { startActivity(new Intent(this, LoginActivity.class)); finish(); });
+        });
+    }
+
+    // Same layout as the PC launcher, on its 1110 x 649 stage
+    private class Hud extends View {
+        private static final int RED = 0xffff2a4d, WHITE = 0xfff4f6fb, MUTED = 0xff8b95aa, PANEL = 0xe60c0e1c, GREEN = 0xff3ddc84;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Bitmap art = BitmapFactory.decodeResource(getResources(), R.drawable.background);
+        private final Bitmap logo = BitmapFactory.decodeResource(getResources(), R.drawable.logo);
+        private final Typeface font = Typeface.createFromAsset(getAssets(), "font.ttf");
+        private float scale, left, top;
+        private Canvas c;
+
+        Hud(Context context) { super(context); }
+
+        private void text(String s, float x, float y, float size, int color, boolean center, boolean title) {
             paint.setColor(color);
             paint.setTextSize(size);
-            paint.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            paint.setTypeface(title ? font : Typeface.DEFAULT);
             paint.setTextAlign(center ? Paint.Align.CENTER : Paint.Align.LEFT);
             c.drawText(s, x, y, paint);
         }
 
-        private void ring(Canvas c, float radius, int color, float width, int parts, float sweep, float start) {
-            paint.setStyle(Paint.Style.STROKE);
+        private void rect(float x, float y, float r, float b, int color) {
             paint.setColor(color);
-            paint.setStrokeWidth(width);
-            for (int i = 0; i < parts; i++)
-                c.drawArc(830 - radius, 440 - radius, 830 + radius, 440 + radius,
-                        start + i * 360f / parts, sweep, false, paint);
+            c.drawRect(x, y, r, b, paint);
         }
 
-        @Override protected void onDraw(Canvas c) {
-            c.drawColor(0xff0b0a24);
+        // a panel with the top left and bottom right corners cut off
+        private void cut(float x, float y, float r, float b, float k, int color) {
+            Path p = new Path();
+            p.moveTo(x + k, y); p.lineTo(r, y); p.lineTo(r, b - k);
+            p.lineTo(r - k, b); p.lineTo(x, b); p.lineTo(x, y + k); p.close();
+            paint.setColor(color);
+            c.drawPath(p, paint);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            c = canvas;
             float fill = Math.max((float) getWidth() / art.getWidth(), (float) getHeight() / art.getHeight());
             float w = art.getWidth() * fill, h = art.getHeight() * fill;
-            box.set((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2);
-            c.drawBitmap(art, null, box, smooth);
-            scale = Math.min(getWidth() / 960f, getHeight() / 540f);
-            left = (getWidth() - 960 * scale) / 2;
-            top = (getHeight() - 540 * scale) / 2;
+            c.drawBitmap(art, null, new RectF((getWidth() - w) / 2, (getHeight() - h) / 2,
+                    (getWidth() + w) / 2, (getHeight() + h) / 2), paint);
+            c.drawColor(0x8c070914);
+            scale = Math.min(getWidth() / 1110f, getHeight() / 649f);
+            left = (getWidth() - 1110 * scale) / 2;
+            top = (getHeight() - 649 * scale) / 2;
             c.translate(left, top);
             c.scale(scale, scale);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xcc0b0a24);
-            c.drawRoundRect(24, 438, 660, 520, 14, 14, paint);
-            c.drawCircle(830, 440, 88, paint);
 
-            ring(c, 86, 0xff1b1950, 2, 1, 360, 0);
-            ring(c, 76, 0xff35e7ff, 7, 3, 70, angle);
-            ring(c, 65, 0xffff3d8a, 3, 4, 40, -angle * 1.5f);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xff15133a);
-            c.drawCircle(830, 440, 55, paint);
-            text(c, busy ? "LOADING" : "PLAY", 830, busy ? 447 : 452, busy ? 20 : 34, 0xffeaf6ff, true);
+            rect(0, 0, 1110, 57, 0xd9070914);
+            c.drawBitmap(logo, null, new RectF(16, 3, 16 + 50f * logo.getWidth() / logo.getHeight(), 53), paint);
+            text("HOME", 248, 29, 17, WHITE, true, true);
+            rect(230, 53, 270, 56, RED);
+            text("DISCORD", 345, 29, 17, MUTED, true, true);
+            text("SETTINGS", 451, 29, 17, MUTED, true, true);
+            text("SQUAD", 551, 29, 17, MUTED, true, true);
+            cut(603, 10, 716, 41, 10, 0xff15233d);
+            text("\u25C6 " + diamonds, 614, 31, 16, 0xff6fd3ff, false, true);
+            text("+", 697, 32, 22, RED, false, true);
+            text("LOG OUT", 763, 29, 15, MUTED, true, true);
+            text("\u25CF " + (connected ? "Connected" : "Offline"), 835, 30, 14, connected ? GREEN : MUTED, false, false);
 
-            text(c, status.length() > 62 ? status.substring(0, 62) + "..." : status, 44, 470, 19, 0xffeaf6ff, false);
-            text(c, "CHOOSE GAME FILE", 44, 504, 18, 0xff35e7ff, false);
-            text(c, "LOG OUT", 340, 504, 18, 0xffff3d8a, false);
-            String diamonds = getIntent().getStringExtra("diamonds");
-            if (diamonds != null && !diamonds.isEmpty()) text(c, diamonds + " diamonds", 780, 44, 24, 0xff0b0a24, false);
-            angle = (angle + (busy ? 5 : .6f)) % 360;
-            postInvalidateDelayed(30);
+            text("THE ZONE IS OPEN AGAIN", 50, 135, 17, RED, false, true);
+            text("DROP IN.", 50, 213, 72, WHITE, false, true);
+            text("SURVIVE.", 50, 281, 72, WHITE, false, true);
+            cut(40, 307, 273, 352, 16, PANEL);
+            if (!online.isEmpty()) text("\u25CF", 64, 336, 14, GREEN, false, false);
+            text(online.isEmpty() ? "Connecting..." : online + (online.equals("1") ? " survivor online" : " survivors online"),
+                    88, 336, 17, WHITE, false, true);
+
+            String[] titles = {"WELCOME", "PATCH NOTES", "GAME DETAILS"};
+            String[] bodies = {"Welcome to FL84 Rebirth,\nsurvivor!", "- New: diamond balance and\nvoucher codes",
+                    "Testing phase.\nThe launcher is open for\ntesting."};
+            for (int i = 0; i < 3; i++) {
+                float x = 48 + i * 216;
+                cut(x, 443, x + 204, 625, 16, PANEL);
+                rect(x + 14, 455, x + 42, 458, RED);
+                text(titles[i], x + 14, 477, 14, RED, false, true);
+                String[] lines = bodies[i].split("\n");
+                for (int n = 0; n < lines.length; n++) text(lines[n], x + 14, 503 + n * 18, 13, WHITE, false, false);
+            }
+            text("VIEW ALL  >>", 278, 614, 13, MUTED, false, true);
+
+            cut(851, 73, 1103, 531, 18, PANEL);
+            paint.setColor(RED);
+            c.drawCircle(890, 112, 23, paint);
+            String me = myName.isEmpty() ? "Survivor" : myName;
+            text(me.substring(0, 1).toUpperCase(), 890, 119, 22, WHITE, true, true);
+            text(me, 928, 108, 18, WHITE, false, true);
+            text(connected ? "Online" : "Offline", 928, 128, 12, connected ? GREEN : MUTED, false, false);
+            rect(867, 149, 1088, 150, 0x44ffffff);
+            text("FRIENDS", 869, 171, 14, WHITE, false, true);
+            cut(867, 183, 1032, 216, 8, 0xff05060f);
+            text("Username", 878, 204, 13, MUTED, false, false);
+            cut(1037, 183, 1088, 215, 8, RED);
+            text("ADD", 1062, 205, 14, WHITE, true, true);
+            List<String[]> list = friends;
+            if (list.isEmpty()) {
+                text("No friends yet. Add someone by", 869, 261, 13, MUTED, false, false);
+                text("their username.", 869, 278, 13, MUTED, false, false);
+            }
+            for (int i = 0; i < Math.min(6, list.size()); i++) {
+                String[] f = list.get(i);
+                float y = 250 + i * 44;
+                text(f[1], 869, y, 15, WHITE, false, true);
+                String state = f[0].equals("on") ? "Online" : f[0].equals("off") ? "Offline"
+                        : f[0].equals("req") ? "Tap to accept" : "Request sent";
+                text(state, 869, y + 17, 11, f[0].equals("on") ? GREEN : MUTED, false, false);
+                text("\u00D7", 1074, y + 8, 22, MUTED, true, false);
+            }
+
+            cut(766, 554, 829, 617, 10, 0xff161d33);
+            text("\u25A3", 797, 596, 30, WHITE, true, false);
+            cut(842, 554, 1071, 617, 12, busy ? 0xff424959 : RED);
+            text(busy ? "LOADING..." : "PLAY", 956, 596, 30, WHITE, true, true);
+            text(status.length() > 48 ? status.substring(0, 48) + "..." : status, 956, 640, 12, WHITE, true, false);
+            text("Unofficial fan project. Not affiliated with Farlight Games.", 48, 642, 11, MUTED, false, false);
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (e.getAction() != MotionEvent.ACTION_UP) return true;
             float x = (e.getX() - left) / scale, y = (e.getY() - top) / scale;
-            if (Math.hypot(x - 830, y - 440) < 90) play();
-            else if (x < 320 && y > 480) choose();
-            else if (x < 460 && y > 480 && !busy) {
-                getSharedPreferences("account", MODE_PRIVATE).edit().clear().apply();
-                startActivity(new Intent(MainActivity.this, LoginActivity.class));
-                finish();
+            if (y < 57) {
+                if (x > 300 && x < 395) discord();
+                else if (x > 400 && x < 505) settings();
+                else if (x > 515 && x < 590) info("Squad", "Squad is only in the PC launcher for now.");
+                else if (x > 600 && x < 720) ask("Redeem a voucher code", code -> friend("redeem_voucher", code));
+                else if (x > 725 && x < 805) logOut();
+            } else if (x > 842 && x < 1071 && y > 554 && y < 620) play();
+            else if (x > 766 && x < 829 && y > 554 && y < 620) choose();
+            else if (x > 264 && x < 468 && y > 443) info("Patch notes", "- New: diamond balance and voucher codes");
+            else if (x > 851 && y > 180 && y < 220) ask("Add a friend by username", name -> friend("add_friend", name));
+            else if (x > 851 && y > 228 && y < 500) {
+                List<String[]> list = friends;
+                int i = (int) ((y - 228) / 44);
+                if (i < list.size()) {
+                    String[] f = list.get(i);
+                    if (x > 1050) friend("remove_friend", f[1]);
+                    else if (f[0].equals("req")) friend("add_friend", f[1]);
+                }
             }
             return true;
         }
